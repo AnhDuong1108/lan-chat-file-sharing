@@ -1,7 +1,9 @@
 import os
+import socket
 import sys
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 if sys.platform == "win32":
     try:
@@ -17,7 +19,7 @@ if SRC_DIR not in sys.path:
 
 from peer_discovery.peer_manager import PeerManager # noqa: E402
 from peer_discovery.presense_message import create_presence_message
-from peer_discovery.listen import process_received_message
+from peer_discovery.listen import PresenceListener, process_received_message
 from common.message import encode_message
 import main
 
@@ -229,6 +231,95 @@ class TestPeerManager(unittest.TestCase):
         online_ids = [p["peer_id"] for p in online_peers]
         self.assertIn("pc-active", online_ids)
         self.assertNotIn("pc-inactive", online_ids)
+
+
+class TestPeerExpiry(unittest.TestCase):
+    def setUp(self):
+        self.manager = PeerManager("local")
+        self.clock_patch = patch("peer_discovery.peer_manager.time.time", return_value=100.0)
+        self.clock = self.clock_patch.start()
+        self.addCleanup(self.clock_patch.stop)
+        for status in ("online", "away", "offline"):
+            message = create_presence_message(status, status, 5000, status)
+            self.manager.update_peer(message, "192.0.2.1")
+
+    def test_default_lists_exclude_peers_at_timeout(self):
+        for elapsed, expected in ((9.999, 1), (10.0, 0), (10.001, 0)):
+            with self.subTest(elapsed=elapsed):
+                self.clock.return_value = 100.0 + elapsed
+                self.assertEqual(len(self.manager.get_online_peers()), expected)
+                self.assertEqual(len(self.manager.get_away_peers()), expected)
+        # Queries filter expired peers before the background cleanup runs.
+        self.assertEqual(self.manager.get_peer("online")["status"], "online")
+
+    def test_explicit_timeout_and_none_remain_supported(self):
+        self.clock.return_value = 110.0
+        for getter in (self.manager.get_online_peers, self.manager.get_away_peers):
+            with self.subTest(getter=getter.__name__):
+                self.assertEqual(len(getter(timeout=11)), 1)
+                self.assertEqual(getter(timeout=10), [])
+                self.assertEqual(len(getter(timeout=None)), 1)
+
+    def test_cleanup_marks_online_and_away_offline_at_timeout(self):
+        self.clock.return_value = 109.999
+        self.manager.cleanup_inactive_peers()
+        self.assertEqual(self.manager.get_peer("online")["status"], "online")
+        self.assertEqual(self.manager.get_peer("away")["status"], "away")
+
+        self.clock.return_value = 110.0
+        self.manager.cleanup_inactive_peers()
+        self.assertTrue(all(p["status"] == "offline" for p in self.manager.get_all_peers()))
+        self.assertEqual(len(self.manager.get_all_peers()), 3)
+
+    def test_new_presence_restores_expired_peer(self):
+        self.clock.return_value = 110.0
+        self.manager.cleanup_inactive_peers()
+        self.assertEqual(self.manager.get_peer("online")["status"], "offline")
+        self.assertEqual(self.manager.get_peer("away")["status"], "offline")
+        self.clock.return_value = 111.0
+        for status, getter in (("online", self.manager.get_online_peers),
+                               ("away", self.manager.get_away_peers)):
+            with self.subTest(status=status):
+                message = create_presence_message(status, status, 5000, status)
+                self.assertTrue(process_received_message(
+                    encode_message(message), "192.0.2.1", self.manager
+                ))
+                self.assertEqual([p["peer_id"] for p in getter()], [status])
+                self.assertEqual(self.manager.get_peer(status)["last_seen"], 111.0)
+
+    def test_listener_expires_peers_during_silence_and_continuous_traffic(self):
+        for traffic in (False, True):
+            with self.subTest(traffic=traffic):
+                self.clock.return_value = 100.0
+                for status in ("online", "away"):
+                    self.manager.update_peer(
+                        create_presence_message(status, status, 5000, status), "192.0.2.1"
+                    )
+                self.clock.return_value = 109.999
+                fresh = create_presence_message("fresh", "Fresh", 5001)
+                self.manager.update_peer(fresh, "192.0.2.2")
+                sock = Mock()
+                with patch("peer_discovery.listen.create_listener_socket", return_value=sock):
+                    listener = PresenceListener(self.manager)
+
+                def receive(size):
+                    if sock.recvfrom.call_count == 1:
+                        self.assertEqual(self.manager.get_peer("online")["status"], "online")
+                        self.assertEqual(self.manager.get_peer("away")["status"], "away")
+                        self.clock.return_value = 110.0
+                    else:
+                        self.assertEqual(self.manager.get_peer("online")["status"], "offline")
+                        self.assertEqual(self.manager.get_peer("away")["status"], "offline")
+                        self.assertEqual(self.manager.get_peer("fresh")["status"], "online")
+                        listener._stopping.set()
+                    if traffic:
+                        return encode_message(fresh), ("192.0.2.2", 9999)
+                    raise socket.timeout()
+
+                sock.recvfrom.side_effect = receive
+                listener._run()
+                self.assertEqual(sock.recvfrom.call_count, 2)
+                sock.close.assert_called_once()
 
 
 class TestMainOrchestration(unittest.TestCase):
