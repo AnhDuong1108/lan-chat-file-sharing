@@ -2,6 +2,8 @@ import time
 import threading
 from typing import Any, Dict, List, Optional
 
+from config import PEER_TIMEOUT
+
 
 class PeerManager:
     """
@@ -125,14 +127,14 @@ class PeerManager:
         with self._lock:
             return [peer.copy() for peer in self.peers.values()]
 
-    def get_online_peers(self, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+    def get_online_peers(self, timeout: Optional[float] = PEER_TIMEOUT) -> List[Dict[str, Any]]:
         """
         Lấy danh sách các peer đang có trạng thái online.
 
-        :param timeout: (Tùy chọn) Thời gian timeout tính bằng giây. Nếu được chỉ định,
-                        peer chỉ được coi là online nếu status == 'online' và
-                        (thời gian hiện tại - last_seen) <= timeout.
-                        Nếu không chỉ định (None), chỉ kiểm tra status == 'online'.
+        :param timeout: Thời gian timeout tính bằng giây, mặc định là PEER_TIMEOUT.
+                        Peer chỉ được coi là online nếu status == 'online' và
+                        (thời gian hiện tại - last_seen) < timeout.
+                        Nếu truyền None, chỉ kiểm tra status == 'online'.
         :return: Danh sách các dictionary thông tin peer đang online.
         """
         with self._lock:
@@ -143,19 +145,19 @@ class PeerManager:
                     continue
                 if timeout is not None:
                     last_seen = peer.get("last_seen", 0.0)
-                    if (now - last_seen) > timeout:
+                    if (now - last_seen) >= timeout:
                         continue
                 online_peers.append(peer.copy())
             return online_peers
 
-    def get_away_peers(self, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+    def get_away_peers(self, timeout: Optional[float] = PEER_TIMEOUT) -> List[Dict[str, Any]]:
         """
         Lấy danh sách các peer có status = 'away'.
 
-        :param timeout: (Tùy chọn) Thời gian timeout tính bằng giây. Nếu được chỉ định,
-                        peer chỉ được coi là away nếu status == 'away' và
-                        (thời gian hiện tại - last_seen) <= timeout.
-                        Nếu không chỉ định (None), chỉ kiểm tra status == 'away'.
+        :param timeout: Thời gian timeout tính bằng giây, mặc định là PEER_TIMEOUT.
+                        Peer chỉ được coi là away nếu status == 'away' và
+                        (thời gian hiện tại - last_seen) < timeout.
+                        Nếu truyền None, chỉ kiểm tra status == 'away'.
         :return: Danh sách (list) các dictionary thông tin peer có status == 'away'.
         """
         with self._lock:
@@ -166,24 +168,24 @@ class PeerManager:
                     continue
                 if timeout is not None:
                     last_seen = peer.get("last_seen", 0.0)
-                    if (now - last_seen) > timeout:
+                    if (now - last_seen) >= timeout:
                         continue
                 away_peers.append(peer.copy())
             return away_peers
 
-    def cleanup_inactive_peers(self, timeout: float = 10) -> None:
+    def cleanup_inactive_peers(self, timeout: float = PEER_TIMEOUT) -> None:
         """
-        Đánh dấu peer là offline nếu thời gian không hoạt động vượt quá timeout.
+        Đánh dấu peer là offline nếu thời gian không hoạt động đạt timeout.
 
         :param timeout: Thời gian không hoạt động tối đa tính bằng giây trước khi
-                        được đánh dấu offline (mặc định: 10 giây).
+                        được đánh dấu offline (mặc định: PEER_TIMEOUT).
         :return: None
         """
         with self._lock:
             now = time.time()
             for peer in self.peers.values():
                 last_seen = peer.get("last_seen", 0.0)
-                if (now - last_seen) > timeout:
+                if (now - last_seen) >= timeout:
                     peer["status"] = "offline"
 
     def remove_peer(self, peer_id: str) -> bool:
